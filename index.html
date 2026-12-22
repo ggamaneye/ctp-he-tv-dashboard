@@ -228,7 +228,7 @@ function render(){
   document.querySelectorAll('#nav [data-i]').forEach(b=>b.onclick=()=>go(+b.dataset.i,true));
   document.getElementById('rot').onclick=()=>{ROTATE=!ROTATE;sched();render()};
   document.getElementById('fs').onclick=()=>{try{(document.documentElement.requestFullscreen||document.documentElement.webkitRequestFullscreen).call(document.documentElement)}catch(e){}};
-  document.getElementById('ft').innerHTML=`<span class="pill snap">SNAPSHOT</span><span>Data as of ${D.today} · Source: CTP_HE Auto Brazing Pressure / Time Check_HE (Google Sheets)</span><span style="margin-left:auto">←/→ page · R rotate · F full screen</span>`;
+  document.getElementById('ft').innerHTML=`<span class="pill ${MODE==='live'?'live':'snap'}">${MODE==='live'?'LIVE':MODE==='part'?'PARTIAL LIVE':'SNAPSHOT'}</span><span>${MODE==='snap'?'Data as of '+D.today:'Updated '+LIVE_AT} · Source: CTP_HE Auto Brazing Pressure / Time Check_HE (Google Sheets)</span><span style="margin-left:auto">←/→ page · R rotate · F full screen</span>`;
   tick();
   try{history.replaceState(null,'','#'+p.id)}catch(e){}
 }
@@ -247,5 +247,53 @@ function fit(){const s=Math.min(innerWidth/1920,innerHeight/1080);document.getEl
 addEventListener('resize',fit);fit();
 const h0=(location.hash||'').slice(1),i0=PAGES.findIndex(p=>p.id===h0);if(i0>=0)cur=i0;
 addEventListener('hashchange',()=>{const j=PAGES.findIndex(p=>p.id===location.hash.slice(1));if(j>=0&&j!==cur){cur=j;render()}});
-render();sched();
+/* ---------- live sync from Google Sheets (falls back to the embedded snapshot) ---------- */
+let MODE='snap',LIVE_AT='';
+const BRZ_ID='1xsRJ41BndHAEjO-f8gCcHLnuHYwgh4qwPVd5ucBgX0o',HE_ID='1NGFnKNE1dbP5wFosXIBOoEI1ljXEul4lBoKD081ijS0';
+function parseCSV(t){const rows=[];let r=[],c='',q=false;for(let i=0;i<t.length;i++){const ch=t[i];if(q){if(ch==='"'){if(t[i+1]==='"'){c+='"';i++}else q=false}else c+=ch}else if(ch==='"')q=true;else if(ch===','){r.push(c);c=''}else if(ch==='\n'){r.push(c);rows.push(r);r=[];c=''}else if(ch!=='\r')c+=ch}if(c!==''||r.length){r.push(c);rows.push(r)}return rows}
+async function gv(id,params){const r=await fetch(`https://docs.google.com/spreadsheets/d/${id}/gviz/tq?tqx=out:csv&${params}`,{cache:'no-store'});if(!r.ok)throw new Error('http');const t=await r.text();if(t.trim().startsWith('<'))throw new Error('login');return parseCSV(t)}
+const lnum=x=>{const v=parseFloat(x);return isNaN(v)?null:v};
+const hmOf=s=>{const m=String(s).match(/ (\d{1,2}):(\d{2})/);return m?m[1].padStart(2,'0')+':'+m[2]:''};
+const isoDay=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+const dayShift=(n)=>{const d=new Date();d.setDate(d.getDate()+n);return isoDay(d)};
+const CTQ_DEF=[['Lower Height ( EVA)',0.7,0.8],['Slit Height (EVA)',0.8,0.9]];
+async function liveBrz(){
+  const out={brz:{}},cut=dayShift(-60);
+  for(const [key,name] of [['o2','O2 Pressure'],['n2','N2 Pressure'],['lpg','LPG Pressure']]){
+    const v=await gv(BRZ_ID,'sheet='+encodeURIComponent(name)),h=v[0].map(x=>x.trim()),I=k=>h.indexOf(k);
+    out.brz[key]=v.slice(1).filter(r=>/^\d{4}-\d{2}-\d{2}/.test(r[I('Date')]||'')&&r[I('Date')].slice(0,10)>=cut)
+      .map(r=>({d:r[I('Date')].slice(0,10),t:hmOf(r[I('Date')]),line:r[I('Line')],shift:r[I('Shift')],x:[1,2,3,4,5].map(i=>lnum(r[I('X'+i)])),avg:lnum(r[I('Avg')]),rng:lnum(r[I('Range')]),zlt:lnum(r[I('Zlt')]),j:r[I('Judgement')],usl:lnum(r[I('USL')]),lsl:lnum(r[I('LSL')]),ucl:lnum(r[I('UCL')]),lcl:lnum(r[I('LCL')]),tgt:lnum(r[I('Target')])}))
+      .sort((a,b)=>(a.d+a.t).localeCompare(b.d+b.t));
+    if(!out.brz[key].length)throw new Error('empty');
+  }
+  try{const a=await gv(BRZ_ID,'sheet=AX_Status&headers=0');
+    const ax=a.filter(r=>['O2 Pressure','N2 Pressure','LPG Pressure'].includes((r[0]||'').trim())).map(r=>({Parameter:r[0].trim(),Status:r[14]||'','Guide (EN)':r[15]||''}));
+    if(ax.length)out.ax=ax}catch(e){}
+  return out;
+}
+async function liveHe(){
+  const q=`select B,C,D,F,G,H,L,N,Q,R where B >= datetime '${dayShift(-30)} 00:00:00'`;
+  const v=await gv(HE_ID,'sheet=CHECKPOINTS&tq='+encodeURIComponent(q));
+  const rows=v.slice(1).filter(r=>/^\d{4}-\d{2}-\d{2}/.test(r[0]||'')).map(r=>[r[0].slice(0,10),hmOf(r[0]),r[1],r[2],r[3],(r[4]||'').trim(),(r[5]||'').trim(),lnum(r[6]),r[7],lnum(r[8]),lnum(r[9])]).sort((a,b)=>(a[0]+a[1]).localeCompare(b[0]+b[1]));
+  if(!rows.length)throw new Error('empty');
+  const out={hechk:rows,ctqraw:[],ctq:[]};
+  for(const r of rows)if(r[5]==='Fin Press'&&CTQ_DEF.some(c=>c[0]===r[6])&&(r[4]==='HE-1'||r[4]==='HE-2')&&r[7]!=null)out.ctqraw.push([r[0],r[1],r[6],r[4],r[7]]);
+  const sd=(a,m)=>a.length>1?Math.sqrt(a.reduce((s,x)=>s+(x-m)*(x-m),0)/(a.length-1)):null;
+  for(const [cp,lo,hi] of CTQ_DEF)for(const ln of ['HE-1','HE-2']){
+    const g=out.ctqraw.filter(r=>r[2]===cp&&r[3]===ln),vs=g.map(r=>r[4]),n=vs.length,m=n?vs.reduce((a,b)=>a+b,0)/n:null,s=n?sd(vs,m):null;
+    const zu=s?(hi-m)/s:null,zl=s?(m-lo)/s:null,z=s?Math.min(zu,zl):null,ng=vs.filter(x=>x<lo||x>hi).length;
+    out.ctq.push(['Fin Press',cp,ln,lo,hi,n,m,s,zu,zl,z,z==null?'n low':n<5?'n low':z>=3?'OK':'Review',ng,n,z,g.length?g[g.length-1][0]+' '+g[g.length-1][1]:'']);
+  }
+  return out;
+}
+async function refresh(){
+  const [b,h]=await Promise.allSettled([liveBrz(),liveHe()]);
+  const nd=Object.assign({},SNAP);let ok=0;
+  if(b.status==='fulfilled'){Object.assign(nd,b.value);ok++}
+  if(h.status==='fulfilled'){Object.assign(nd,h.value);ok++}
+  if(!ok)return;           /* sheets are private or blocked: keep the snapshot */
+  nd.today=isoDay(new Date());D=nd;MODE=ok===2?'live':'part';LIVE_AT=new Date().toTimeString().slice(0,5);render();
+}
+
+render();sched();refresh();setInterval(refresh,10*60*1000);
 </script></body></html>
